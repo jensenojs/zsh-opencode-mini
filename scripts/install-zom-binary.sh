@@ -41,7 +41,9 @@ curl -fL --progress-bar "$URL" -o "$TMP"
 chmod +x "$TMP"
 # 先跑再换：资产坏了或不是 zom 构建时，已装的二进制保持不动。
 # 换完才发现坏，用户下一次 summon 就是一次崩溃。
-if ! probe=$("$TMP" --version 2>&1) || [[ "$probe" != *-zom-* ]]; then
+# 版本后段可能是老格式 -zom-29（CI run number）或新语义版 -zom.2（tag 派生），
+# 两种都是 zom channel；只认连字符会把新构建误判成官方二进制而拒绝安装。
+if ! probe=$("$TMP" --version 2>&1) || [[ "$probe" != *-zom-* && "$probe" != *-zom.* ]]; then
   echo "==> downloaded binary failed its version probe; keeping the installed one" >&2
   echo "    $probe" >&2
   rm -f "$TMP"
