@@ -17,12 +17,6 @@ const DEFAULT_IDLE_MINUTES = 30
 // compaction leaves behind is always under it, so the summary is never
 // summarized again while the session sits untouched.
 const DEFAULT_MIN_CONTEXT_TOKENS = 200_000
-// Compaction reports usage of its own. A delta that re-armed the timer would
-// compact again and again with the user never sending a prompt, so the extension
-// stays deaf for a while after firing and waits for real activity.
-const QUIET_AFTER_COMPACT_MS = 5 * 60_000
-const DEDUPE_MS = 10 * 60_000
-
 // The session's own clock, in the shapes the wire can hand over: the schema is
 // epoch millis, the SDK may already have decoded it to a Date or a DateTime,
 // and a server build without `updated` still reports when the last run ended.
@@ -36,13 +30,13 @@ const activityAt = (session) => {
   return 0
 }
 
-// "Nothing to compact yet" is the server's verdict, not a failure: the history
-// outside the keep window is already gone. The SDK surfaces it as an error, so
-// match the message and the typed fields the wire may carry instead.
-const nothingToCompact = (e) =>
-  /nothing to compact/i.test(String(e?.message ?? "")) ||
-  e?.data?.type === "compaction.unavailable" ||
-  e?.error?.type === "compaction.unavailable"
+// What the server compacts is the context since the last compaction, and a
+// compaction leaves only its summary and bookkeeping rows there. Anything the
+// user or the model said after it is new material; until then a request would
+// be answered "Nothing to compact yet" and recorded as a failed compaction in
+// the conversation. The verdict is decided by the context, so ask the context.
+const hasNewWork = (messages) =>
+  Array.isArray(messages) && messages.some((m) => m?.type === "user" || m?.type === "assistant")
 
 const INSTRUCTION = [
   "This conversation is being compacted for a terminal assistant that keeps one session for months.",
@@ -56,8 +50,12 @@ const INSTRUCTION = [
 export default {
   id: "zom-idle-compact",
   async setup(ctx, host = {}) {
-    if (typeof host.session?.get !== "function" || typeof host.session?.compact !== "function") {
-      host.report?.("host missing session.get/compact — companion build is too old")
+    if (
+      typeof host.session?.get !== "function" ||
+      typeof host.session?.compact !== "function" ||
+      typeof host.session?.context !== "function"
+    ) {
+      host.report?.("host missing session.get/compact/context — companion build is too old")
       return
     }
     if (typeof host.onUsageDelta !== "function") {
@@ -73,15 +71,6 @@ export default {
     const idleMs = (Number.isFinite(settings.idleMinutes) ? settings.idleMinutes : DEFAULT_IDLE_MINUTES) * 60_000
     const minContext = Number.isFinite(settings.minContextTokens) ? settings.minContextTokens : DEFAULT_MIN_CONTEXT_TOKENS
     const timers = new Map()
-    const lastFire = new Map()
-    const muted = new Map()
-    // Size at which the server last said there was nothing to fold. Asking again
-    // before a whole window of new material has accumulated is asking a question
-    // whose answer cannot have changed; the timer stays off until it has.
-    const refusedAt = new Map()
-    // The last size each session reported; the refusal floor is compared
-    // against it, and fire() needs it without a delta in hand.
-    const lastSize = new Map()
     const firing = new Set()
     let reportedNoSize = false
     // When each session last reported usage. A subagent runs as its own
@@ -151,20 +140,10 @@ export default {
           arm(sid, idleMs - (Date.now() - childAt))
           return
         }
-        if (Date.now() - (lastFire.get(sid) ?? 0) < DEDUPE_MS) return
-        const size = lastSize.get(sid) ?? 0
-        lastFire.set(sid, Date.now())
-        muted.set(sid, Date.now() + QUIET_AFTER_COMPACT_MS)
-        try {
-          await host.session.compact(sid)
-          refusedAt.delete(sid)
-        } catch (e) {
-          if (!nothingToCompact(e)) throw e
-          // The fold found nothing to summarize. Record the size so the next
-          // window can tell "still nothing" from "grown since", and stay quiet:
-          // a no-op is not something the user has to hear about.
-          refusedAt.set(sid, size)
-        }
+        // A compaction's own usage re-arms the timer; once it has run there is
+        // nothing new, and this is where that ends.
+        if (!hasNewWork(await host.session.context(sid))) return
+        await host.session.compact(sid)
       } catch (e) {
         host.report?.(`compaction failed for ${sid}: ${e?.message ?? e}`)
       } finally {
@@ -195,28 +174,11 @@ export default {
         }
         return
       }
-      if ((muted.get(sid) ?? 0) > Date.now()) return
-      // Only a request that is not the fold itself describes what the
-      // conversation carries; the quiet window keeps the fold's own bill out.
-      lastSize.set(sid, size)
       // Nothing worth compacting: drop whatever timer the previous, larger
       // conversation armed.
       if (size < minContext) {
         disarm(sid)
         return
-      }
-      // Already asked at this size and the server had nothing to fold. Only a
-      // whole window of new material makes the question new again: a refusal
-      // means every surviving range is protected, and any smaller growth is
-      // more of the same protected tail. Asking earlier would burn a visible
-      // compaction message on a refusal that is already known.
-      const refused = refusedAt.get(sid)
-      if (refused !== undefined) {
-        if (size <= refused + minContext) {
-          disarm(sid)
-          return
-        }
-        refusedAt.delete(sid)
       }
       arm(sid, idleMs)
     })

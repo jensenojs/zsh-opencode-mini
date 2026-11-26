@@ -1215,6 +1215,8 @@ export async function loadExtensions(ctx, dataDir, agentID = OWN_AGENT, cfg = {}
       retitle: (sessionID, title) => ctx.session.update({ sessionID, title }),
       get: (sessionID) => ctx.session.get({ sessionID }),
       compact: (sessionID) => ctx.session.compact({ sessionID, delivery: "queue" }),
+      // The messages the model would see next: what a compaction has not yet folded.
+      context: (sessionID) => ctx.session.context({ sessionID }),
     },
     // The summarizer's instructions ride the compaction request, and a hook may
     // only be mutated by the host (extension views are frozen). Register once per

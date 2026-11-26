@@ -392,6 +392,12 @@ function delta(ext, sid, dInput, dRead) {
   rmSync(dataDir, { recursive: true, force: true })
 }
 
+// What the context holds: right after a compaction only its summary and
+// bookkeeping rows; once someone speaks again, new material.
+const FOLDED = [{ type: "compaction" }, { type: "idle" }]
+const NEW_WORK = [...FOLDED, { type: "user" }, { type: "assistant" }]
+let folded = false
+
 // --- idle compaction: only the mini's own conversation ----------------------
 {
   const { ctx } = makeCtx()
@@ -414,6 +420,7 @@ function delta(ext, sid, dInput, dRead) {
     session: {
       get: async (sessionID) => sessions[sessionID],
       compact: async (sessionID) => compacted.push(sessionID),
+      context: async () => (folded ? FOLDED : NEW_WORK),
     },
   }
   await idleCompact.setup(ctx, host)
@@ -424,11 +431,14 @@ function delta(ext, sid, dInput, dRead) {
   await new Promise((r) => setTimeout(r, 60))
   check("an idle root session is compacted", compacted.length === 1 && compacted[0] === "ses_root")
 
-  // Compaction reports usage of its own; the quiet window keeps that from
-  // arming the next one without the user ever sending a prompt.
+  // Compaction reports usage of its own and re-arms the timer. A compaction
+  // leaves its summary and bookkeeping rows in the context, so the re-armed
+  // timer finds nothing new and stays quiet.
+  folded = true
   listeners[0]({ sid: "ses_root", dInput: 250_000, dRead: 20_000, dWrite: 0 })
   await new Promise((r) => setTimeout(r, 60))
-  check("compaction does not repeat inside the quiet window", compacted.length === 1)
+  check("compaction does not repeat on its own usage", compacted.length === 1)
+  folded = false
 
   listeners[0]({ sid: "ses_child", dInput: 250_000, dRead: 20_000, dWrite: 0 })
   listeners[0]({ sid: "ses_other", dInput: 250_000, dRead: 20_000, dWrite: 0 })
@@ -458,6 +468,7 @@ function delta(ext, sid, dInput, dRead) {
     session: {
       get: async (sessionID) => sessions[sessionID],
       compact: async (sessionID) => compacted.push(sessionID),
+      context: async () => (folded ? FOLDED : NEW_WORK),
     },
   }
   await idleCompact.setup(ctx, host)
@@ -497,6 +508,7 @@ function delta(ext, sid, dInput, dRead) {
     session: {
       get: async (sessionID) => sessions[sessionID],
       compact: async (sessionID) => compacted.push(sessionID),
+      context: async () => (folded ? FOLDED : NEW_WORK),
     },
   }
   await idleCompact.setup(ctx, host)
@@ -518,12 +530,13 @@ function delta(ext, sid, dInput, dRead) {
   check("a conversation over the floor is compacted", compacted[0] === "ses_small")
 }
 
-// --- idle compaction: a refusal is a verdict, not a retry ------------------
+// --- idle compaction: nothing is asked until there is something to fold ----
 {
   const { ctx } = makeCtx()
   const compacted = []
   const reports = []
   const listeners = []
+  let context = FOLDED
   const sessions = { ses_full: { sessionID: "ses_full", agent: "mini" } }
   const host = {
     agent: "mini",
@@ -533,42 +546,36 @@ function delta(ext, sid, dInput, dRead) {
     compactionPrompt: () => {},
     session: {
       get: async (sessionID) => sessions[sessionID],
-      // The server's answer when the history outside the keep window is empty.
+      // The server answers "Nothing to compact yet", and writes a failed
+      // compaction into the conversation, exactly when the context has no
+      // message after the last compaction. That request must never be sent.
+      context: async () => context,
       compact: async (sessionID) => {
         compacted.push(sessionID)
-        throw new Error("Nothing to compact yet")
+        if (!context.some((m) => m.type === "user" || m.type === "assistant")) throw new Error("Nothing to compact yet")
       },
     },
   }
-  // The retry cadence is measured in minutes; the clock is the only way to see
-  // it without waiting. Date rides along so the idle recheck reads the same one.
   mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() })
   try {
     await idleCompact.setup(ctx, host)
     listeners[0]({ sid: "ses_full", dInput: 250_000, dRead: 20_000, dWrite: 0 }) // 270k
     mock.timers.tick(30 * 60_000)
     await new Promise((r) => setImmediate(r))
-    check("the first idle window asks once", compacted.length === 1)
-    check("a refusal is not reported as a failure", reports.length === 0)
+    check("a context with only a summary is not compacted", compacted.length === 0)
+    check("skipping it is not reported", reports.length === 0)
 
-    // Same size: the question already has an answer.
+    // A bigger request re-arms the timer and still finds nothing.
+    listeners[0]({ sid: "ses_full", dInput: 500_000, dRead: 20_000, dWrite: 0 })
+    mock.timers.tick(30 * 60_000)
+    await new Promise((r) => setImmediate(r))
+    check("a bigger request does not change that", compacted.length === 0)
+
+    context = NEW_WORK
     listeners[0]({ sid: "ses_full", dInput: 250_000, dRead: 20_000, dWrite: 0 })
     mock.timers.tick(30 * 60_000)
     await new Promise((r) => setImmediate(r))
-    check("a refusal is not retried at the same size", compacted.length === 1)
-
-    // Grown, but by less than a whole window: the history is still the same
-    // protected tail the refusal already described.
-    listeners[0]({ sid: "ses_full", dInput: 400_000, dRead: 20_000, dWrite: 0 }) // 420k
-    mock.timers.tick(30 * 60_000)
-    await new Promise((r) => setImmediate(r))
-    check("growth under one window past the refusal does not ask", compacted.length === 1)
-
-    // Grown past the refusal by a whole window: worth asking again.
-    listeners[0]({ sid: "ses_full", dInput: 500_000, dRead: 20_000, dWrite: 0 }) // 520k
-    mock.timers.tick(30 * 60_000)
-    await new Promise((r) => setImmediate(r))
-    check("growth past the refusal by a window asks again", compacted.length === 2)
+    check("once someone has spoken it compacts", compacted.length === 1 && reports.length === 0)
   } finally {
     mock.timers.reset()
   }
@@ -593,6 +600,7 @@ function delta(ext, sid, dInput, dRead) {
     session: {
       get: async (sessionID) => sessions[sessionID],
       compact: async (sessionID) => compacted.push(sessionID),
+      context: async () => (folded ? FOLDED : NEW_WORK),
     },
   }
   await idleCompact.setup(ctx, host)
