@@ -1348,6 +1348,16 @@ fi
 __zom_install_opencode_parts() {
   local cfg_base="${XDG_CONFIG_HOME:-$HOME/.config}"
   local src_dir="${${(%):-%x}:A:h}"
+  # devPath 指向的工作树是 opencode 侧的唯一源：扩展本来就由 companion 运行时
+  # 直读它（loadExtensions 的 devRoot），companion.js 若仍从插件克隆复制，两者
+  # 就会漂移——装的是旧 companion、跑的是新扩展，正是 "companion build is too
+  # old" 的来源。工作树里没有 companion.js 时回退到克隆，避免半个检出把插件装坏。
+  local dev_dir
+  dev_dir=$(__zom_config_json 2>/dev/null | jq -r '.companion.devPath // empty' 2>/dev/null)
+  if [[ -n "$dev_dir" ]]; then
+    dev_dir="${dev_dir/#\~/$HOME}"
+    [[ -f "$dev_dir/companion.js" ]] && src_dir="$dev_dir"
+  fi
   local -a parts=(
     "companion.js:$cfg_base/opencode/plugins/zom-companion.js"
   )

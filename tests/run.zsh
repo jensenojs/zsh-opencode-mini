@@ -1216,6 +1216,33 @@ t_S43_zom_update() {
   cleanup
 }
 
+# S44: devPath makes the working tree the single source for the opencode-side
+# parts. companion and extensions must come from that one tree together; if
+# companion still came from the plugin's own checkout they would drift into
+# "companion build is too old" on the next shell.
+t_S44_install_from_devpath() {
+  sandbox
+  local devtree="$TD/devtree"
+  mkdir -p "$devtree/extensions"
+  print -r -- '// companion from devPath' > "$devtree/companion.js"
+  print -r -- 'export default {}' > "$devtree/extensions/marker.js"
+  write_config <<EOF
+{"companion":{"devPath":"$devtree"}}
+EOF
+  run_zsh 'true'
+  assert_contains "S44 companion installed from devPath" \
+    "$(cat "$HOME/.config/opencode/plugins/zom-companion.js")" "companion from devPath"
+  assert_file_exists "$XDG_CONFIG_HOME/zsh-opencode-mini/extensions/marker.js" \
+    "S44 extension installed from devPath"
+  # Without devPath the plugin directory stays the source: an empty tree must
+  # not leave the install half-broken.
+  sandbox
+  run_zsh 'true'
+  assert_contains "S44 no devPath keeps plugin companion" \
+    "$(cat "$HOME/.config/opencode/plugins/zom-companion.js")" "zom-companion"
+  cleanup
+}
+
 for t in t_S1_recording t_S2_escaping t_S3_failure_signal t_S4_datetime_selfload \
          t_S5_osc_frame t_S6_zom_launch t_S8_keybind \
          t_S9_config_dataDir t_S10_companion_contract t_S10b_extensions_suite \
@@ -1229,7 +1256,7 @@ for t in t_S1_recording t_S2_escaping t_S3_failure_signal t_S4_datetime_selfload
          t_S32_prefill_consumed_once t_S33_hook_stdin_tty t_S34_osc_switch \
          t_S35_stderr_tail t_S37_stderr_dual_mode \
          t_S38_failure_tty_scope t_S39_hook_registration \
-         t_S41_crash_restore t_S42_install_probe t_S43_zom_update; do
+         t_S41_crash_restore t_S42_install_probe t_S43_zom_update t_S44_install_from_devpath; do
   print -r -- "[$t]"
   $t
 done
