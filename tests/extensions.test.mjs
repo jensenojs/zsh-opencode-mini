@@ -11,6 +11,7 @@ import { mock } from "node:test"
 import stateWatch from "../extensions/state-watch.js"
 import idleCompact from "../extensions/idle-compact.js"
 import sessionTitle from "../extensions/session-title.js"
+import mainSession from "../extensions/main-session.js"
 import { loadExtensions, resetGenerationState, trimTailFile } from "../companion.js"
 
 let pass = 0
@@ -280,6 +281,83 @@ function delta(ext, sid, dInput, dRead) {
   }
 }
 
+// --- main-session ----------------------------------------------------------
+{
+  const boot = (config, agent = "mini", sessions = {}) => {
+    const c = makeCtx()
+    const pinned = []
+    // The capability the extension uses: a session lookup and one pin door.
+    // The assertions read the pinned ids; the lookup answers parentID so the
+    // test can tell a subagent from the conversation the user returns to.
+    const h = makeHost(undefined, agent)
+    h.host.session = {
+      get: async (id) => ({ id, ...(sessions[id] ?? {}) }),
+      pin: (id) => pinned.push(id),
+    }
+    if (config) h.host.config = { ...h.host.config, ...config }
+    return { c, h, pinned }
+  }
+  const fire = (c, sid, agent = "mini") =>
+    c.fire("context", { sessionID: sid, system: [], messages: [], agent })
+  const tick = () => new Promise((r) => setTimeout(r, 0))
+
+  {
+    const { c, h, pinned } = boot()
+    await mainSession.setup(c.ctx, h.host)
+    fire(c, "ses_main")
+    await tick()
+    check("the active mini session becomes the resume pointer", pinned.length === 1 && pinned[0] === "ses_main")
+  }
+
+  {
+    const { c, h, pinned } = boot()
+    await mainSession.setup(c.ctx, h.host)
+    fire(c, "ses_main")
+    await tick()
+    fire(c, "ses_main")
+    await tick()
+    check("the same session pins once, not on every request", pinned.length === 1)
+  }
+
+  {
+    const { c, h, pinned } = boot()
+    await mainSession.setup(c.ctx, h.host)
+    fire(c, "ses_old")
+    await tick()
+    fire(c, "ses_new")
+    await tick()
+    check(
+      "a new session (/new) moves the pointer forward",
+      pinned.length === 2 && pinned[0] === "ses_old" && pinned[1] === "ses_new",
+    )
+  }
+
+  {
+    const { c, h, pinned } = boot(undefined, "mini", { ses_child: { parentID: "ses_parent" } })
+    await mainSession.setup(c.ctx, h.host)
+    fire(c, "ses_child")
+    await tick()
+    check("a subagent session is not pinned as the resume target", pinned.length === 0)
+  }
+
+  {
+    const { c, h, pinned } = boot()
+    await mainSession.setup(c.ctx, h.host)
+    fire(c, "ses_other", "orchestrator")
+    await tick()
+    check("another agent's session is not pinned", pinned.length === 0)
+  }
+
+  {
+    const { c, h, pinned } = boot()
+    h.host.session = {}
+    await mainSession.setup(c.ctx, h.host)
+    check(
+      "a host without session.pin/get is reported, not silently degraded",
+      h.reports.some((r) => r.includes("session.pin/get")),
+    )
+  }
+}
 // --- isolation via loadExtensions ------------------------------------------
 {
   const cfgDir = mkdtempSync(join(tmpdir(), "zom-ext-iso-"))

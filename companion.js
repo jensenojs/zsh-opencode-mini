@@ -1217,6 +1217,22 @@ export async function loadExtensions(ctx, dataDir, agentID = OWN_AGENT, cfg = {}
       compact: (sessionID) => ctx.session.compact({ sessionID, delivery: "queue" }),
       // The messages the model would see next: what a compaction has not yet folded.
       context: (sessionID) => ctx.session.context({ sessionID }),
+      // Pin this session as the one C-x resumes: the zsh side reads this
+      // pointer on the next summon, so `/new` in the composer takes effect
+      // without any shell-side action. Atomic (tmp+rename) because a torn
+      // write would leave the pointer unreadable and the launcher would mint a
+      // fresh id instead of resuming this one.
+      pin: (sessionID) => {
+        const stateDir = join(
+          process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"),
+          "zsh-opencode-mini",
+        )
+        mkdirSync(stateDir, { recursive: true })
+        const file = join(stateDir, "main-session")
+        const tmp = `${file}.${process.pid}.tmp`
+        writeFileSync(tmp, `${sessionID}\n`)
+        renameSync(tmp, file)
+      },
     },
     // The summarizer's instructions ride the compaction request, and a hook may
     // only be mutated by the host (extension views are frozen). Register once per
