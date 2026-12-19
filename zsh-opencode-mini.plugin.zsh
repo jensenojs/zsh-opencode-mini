@@ -53,119 +53,40 @@ except Exception:
 PYTOML
 }
 
-# The document is parsed exactly once, at source time: one jq emits every
-# shell-side raw value into ZOM_CFG (@sh does the quoting, so values with
-# quotes or newlines survive), and the resolution section below reads only
-# the table. Opening a shell costs a fixed two forks (sed + jq) regardless
-# of key count. ZOM_CFG_STATUS records how the load went; zom-config
-# reports it.
+# The document is parsed exactly once, at source time by one Python process:
+# it validates the TOML and emits every raw shell/companion value into ZOM_CFG
+# with shell quoting (no jq fork). ZOM_CFG_STATUS records how the load went;
+# zom-config reports it. Recipes stay on-demand via __zom_config_json.
 typeset -gA ZOM_CFG=()
 typeset -g ZOM_CFG_STATUS=absent
 __zom_cfg_load() {
-  # Baseline for "no config": every known key present but empty — spelled out
-  # without jq, so a half-populated table (and a nounset death on a missing
-  # key) is impossible even when jq itself is unavailable.
-  local -r empty='ZOM_CFG[binary]=""
-    ZOM_CFG[keybind]=""
-    ZOM_CFG[keybindConflict]=""
-    ZOM_CFG[dataDir]=""
-    ZOM_CFG[agent]=""
-    ZOM_CFG[resume]=""
-    ZOM_CFG[replay]=""
-    ZOM_CFG[replayLimit]=""
-    ZOM_CFG[passthrough]=""
-    ZOM_CFG[passthroughKeys]=""
-    ZOM_CFG[historyRetainMonths]=""
-    ZOM_CFG[osc]=""
-    ZOM_CFG[stderrCapture]=""
-    ZOM_CFG[failurePrefill]=""
-    ZOM_CFG[model]=""
-    ZOM_CFG[leader]=""
-    ZOM_CFG[failureTtlSeconds]=""
-    ZOM_CFG[recentDefaultN]=""'
-  # One document, one jq: emit all assignments. `// ""` maps jq's falsy
-  # values (null/false) to empty = "not set", exactly what the per-key
-  # `// empty` reads did before; a wrong-typed section makes jq fail, which
-  # lands in the same loud-defaults path as a syntax error.
-  local -r q='.shell as $s |
-    "ZOM_CFG[binary]="            + (($s.binary         // "") | @sh),
-    "ZOM_CFG[keybind]="           + (($s.keybind        // "") | @sh),
-    "ZOM_CFG[keybindConflict]="   + (($s.keybindConflict // "") | @sh),
-    "ZOM_CFG[dataDir]="           + (($s.dataDir        // "") | @sh),
-    "ZOM_CFG[agent]="             + (($s.agent          // "") | @sh),
-    "ZOM_CFG[resume]="            + (($s.resume         // "") | @sh),
-    "ZOM_CFG[replay]="            + (($s.replay         // "") | @sh),
-    "ZOM_CFG[replayLimit]="       + (($s.replayLimit    // "") | @sh),
-    "ZOM_CFG[passthrough]="       + (($s.passthrough    // "") | @sh),
-    "ZOM_CFG[passthroughKeys]="   + (($s.passthroughKeys // "") | @sh),
-    "ZOM_CFG[historyRetainMonths]=" + (($s.historyRetainMonths // "") | @sh),
-    "ZOM_CFG[osc]="               + (($s.osc            // "") | @sh),
-    "ZOM_CFG[stderrCapture]="     + (($s.stderrCapture  // "") | @sh),
-    "ZOM_CFG[failurePrefill]="    + (($s.failurePrefill // "") | @sh),
-    "ZOM_CFG[model]="             + (($s.model          // "") | @sh),
-    "ZOM_CFG[leader]="            + (($s.leader         // "") | @sh),
-    "ZOM_CFG[failureTtlSeconds]=" + ((.companion.failureTtlSeconds // "") | @sh),
-    "ZOM_CFG[recentDefaultN]="    + ((.companion.recentDefaultN    // "") | @sh)'
-  local assignments
+  local _k
+  local -a _empty_keys=(
+    binary keybind keybindConflict dataDir agent resume replay replayLimit
+    passthrough passthroughKeys historyRetainMonths osc stderrCapture
+    failurePrefill model leader failureTtlSeconds recentDefaultN devPath
+  )
   if [[ ! -f "$ZOM_CONFIG" ]]; then
-    eval "$empty"
-  elif assignments=$(__zom_config_json | jq -re "$q" 2>/dev/null); then
-    ZOM_CFG_STATUS=ok
-    eval "$assignments"
-  else
-    print -u2 -- "zsh-opencode-mini: config unparsable, using defaults ($ZOM_CONFIG)"
-    ZOM_CFG_STATUS=unparsable
-    eval "$empty"
+    for _k in $_empty_keys; do ZOM_CFG[$_k]=""; done
+    return 0
   fi
-}
-
-# ---- Single source of defaults --------------------------------------------
-# Every user-facing default lives in this one table. Resolution below and the
-# zom-config report both read it; no other literal default for these keys
-# exists in this file. [model] is empty on purpose: unpinned means the
-# agent's global model applies untouched.
-typeset -gA ZOM_DEFAULTS=(
-  [binary]="opencode-zom"
-  [keybind]="^X"
-  [keybindConflict]="notify"
-  [dataDir]="${XDG_DATA_HOME:-$HOME/.local/share}/zsh-opencode-mini"
-  [agent]="mini"
-  [resume]="main"
-  [replay]="on"
-  [replayLimit]="50"
-  [passthrough]="on"
-  [passthroughKeys]=""
-  [historyRetainMonths]="6"
-  [osc]="on"
-  [stderrCapture]="on"
-  [failurePrefill]=$'上一条命令失败了（exit {exit}）：{cmd}\n帮我分析失败原因并给出修复建议'
-  [model]=""
-  [leader]="ctrl+m"
-  [failureTtlSeconds]="600"
-  [recentDefaultN]="20"
-)
-
-__zom_cfg_load
-
-# ---- Config validation (product surface, not decoration) ------------------
-# Every value below is read individually and normalized, so a typo in a key
-# name is invisible: the real key keeps its default and the shell behaves as
-# if the line were never written. Same for a wrong type, which jq silently
-# turns into an empty string. Both are the kind of failure a user cannot debug
-# from the outside, so the loader reports them once per shell instead of
-# guessing. Values are still read elsewhere; this pass only reports.
-__zom_config_check() {
-  [[ -n "${__ZOM_CONFIG_CHECKED:-}" ]] && return 0
-  __ZOM_CONFIG_CHECKED=1
-  [[ -f "$ZOM_CONFIG" ]] || return 0
-  __zom_python || return 0
-  "$__ZOM_PY" - "$ZOM_CONFIG" <<'PYCHECK'
-import sys
-import tomllib
+  local assignments candidate rc=0 found=0
+  for candidate in ${=ZOM_PYTHON:-} python3 python3.14 python3.13 python3.12 python3.11; do
+    command -v "$candidate" >/dev/null 2>&1 || continue
+    assignments=$("$candidate" - "$ZOM_CONFIG" <<'PYTOML'
+import shlex, sys
+try:
+    import tomllib
+except ModuleNotFoundError:
+    raise SystemExit(86)
 
 STR, INT, LIST = "string", "integer", "array"
-# key -> accepted types. Unions are spelled out; "off" as a value of an
-# integer key (historyRetainMonths) is a string and is accepted there.
+SHELL_KEYS = (
+    "binary", "keybind", "keybindConflict", "dataDir", "agent", "resume",
+    "replay", "replayLimit", "passthrough", "passthroughKeys",
+    "historyRetainMonths", "osc", "stderrCapture", "failurePrefill",
+    "model", "leader",
+)
 SHELL = {
     "binary": (STR,), "dataDir": (STR,), "agent": (STR,), "keybind": (STR,),
     "keybindConflict": (STR,), "resume": (STR,), "replay": (STR,),
@@ -201,7 +122,7 @@ try:
     with open(sys.argv[1], "rb") as handle:
         doc = tomllib.load(handle)
 except Exception:
-    raise SystemExit(0)  # the loader already reports unparsable configs
+    raise SystemExit(1)  # the loader reports unparsable configs loudly
 
 problems = []
 for section, schema in (("shell", SHELL), ("companion", COMPANION)):
@@ -242,9 +163,74 @@ for line in problems[:6]:
     print(f"zsh-opencode-mini: config: {line}", file=sys.stderr)
 if len(problems) > 6:
     print(f"zsh-opencode-mini: config: {len(problems) - 6} more", file=sys.stderr)
-PYCHECK
+
+# Match the old jq -re loader: a non-table section makes the document unusable.
+for section in ("shell", "companion"):
+    if section in doc and not isinstance(doc[section], dict):
+        raise SystemExit(1)
+
+shell = doc.get("shell") or {}
+companion = doc.get("companion") or {}
+def value(raw):
+    if raw is None or raw is False:
+        return ""
+    if raw is True:
+        return "true"
+    return raw
+for key in SHELL_KEYS:
+    print(f"ZOM_CFG[{key}]={shlex.quote(str(value(shell.get(key))))}")
+for key in ("failureTtlSeconds", "recentDefaultN", "devPath"):
+    print(f"ZOM_CFG[{key}]={shlex.quote(str(value(companion.get(key))))}")
+PYTOML
+)
+    rc=$?
+    if (( rc == 86 )); then continue; fi
+    found=1
+    break
+  done
+  if (( ! found )); then
+    print -u2 -- "zsh-opencode-mini: no python3 with tomllib (3.11+) found; config is ignored."
+    print -u2 -- "  set ZOM_PYTHON=/path/to/python3 or install one."
+    ZOM_CFG_STATUS=unparsable
+    for _k in $_empty_keys; do ZOM_CFG[$_k]=""; done
+  elif (( rc == 0 )); then
+    __ZOM_PY=$candidate
+    ZOM_CFG_STATUS=ok
+    eval "$assignments"
+  else
+    print -u2 -- "zsh-opencode-mini: config unparsable, using defaults ($ZOM_CONFIG)"
+    ZOM_CFG_STATUS=unparsable
+    for _k in $_empty_keys; do ZOM_CFG[$_k]=""; done
+  fi
 }
-__zom_config_check
+
+# ---- Single source of defaults --------------------------------------------
+# Every user-facing default lives in this one table. Resolution below and the
+# zom-config report both read it; no other literal default for these keys
+# exists in this file. [model] is empty on purpose: unpinned means the
+# agent's global model applies untouched.
+typeset -gA ZOM_DEFAULTS=(
+  [binary]="opencode-zom"
+  [keybind]="^X"
+  [keybindConflict]="notify"
+  [dataDir]="${XDG_DATA_HOME:-$HOME/.local/share}/zsh-opencode-mini"
+  [agent]="mini"
+  [resume]="main"
+  [replay]="on"
+  [replayLimit]="50"
+  [passthrough]="on"
+  [passthroughKeys]=""
+  [historyRetainMonths]="6"
+  [osc]="on"
+  [stderrCapture]="on"
+  [failurePrefill]=$'上一条命令失败了（exit {exit}）：{cmd}\n帮我分析失败原因并给出修复建议'
+  [model]=""
+  [leader]="ctrl+m"
+  [failureTtlSeconds]="600"
+  [recentDefaultN]="20"
+)
+
+__zom_cfg_load
 
 # ---- Resolution: config table + defaults -> effective shell state ----------
 # Every branch reads the raw ZOM_CFG[...] value and normalizes it (off
@@ -460,7 +446,7 @@ esac
 # cursor read below. Recording stays at one external process per command (the
 # base64 for the OSC frame). Do not assume the host zshrc loaded these.
 (( $+EPOCHREALTIME )) || zmodload zsh/datetime
-zmodload zsh/stat zsh/system 2>/dev/null
+zmodload zsh/stat zsh/system zsh/mapfile 2>/dev/null
 (( $+builtins[zstat] && $+builtins[sysread] )) || \
   print -u2 -- "zsh-opencode-mini: zsh/stat + zsh/system unavailable — outbox notifications disabled"
 
@@ -1352,8 +1338,7 @@ __zom_install_opencode_parts() {
   # 直读它（loadExtensions 的 devRoot），companion.js 若仍从插件克隆复制，两者
   # 就会漂移——装的是旧 companion、跑的是新扩展，正是 "companion build is too
   # old" 的来源。工作树里没有 companion.js 时回退到克隆，避免半个检出把插件装坏。
-  local dev_dir
-  dev_dir=$(__zom_config_json 2>/dev/null | jq -r '.companion.devPath // empty' 2>/dev/null)
+  local dev_dir="${ZOM_CFG[devPath]:-}"
   if [[ -n "$dev_dir" ]]; then
     dev_dir="${dev_dir/#\~/$HOME}"
     [[ -f "$dev_dir/companion.js" ]] && src_dir="$dev_dir"
@@ -1381,7 +1366,8 @@ __zom_install_opencode_parts() {
     dst="${part#*:}"
     [[ -f "$src" ]] || continue
     [[ -L "$dst" ]] && rm -f "$dst"
-    [[ -f "$dst" ]] && cmp -s "$src" "$dst" && continue
+    # 用 zsh/mapfile 读入内容比较，省掉每文件一次 cmp 子进程。
+    [[ -f "$dst" && "${mapfile[$src]:-}" == "${mapfile[$dst]:-}" ]] && continue
     mkdir -p "${dst:h}" 2>/dev/null || continue
     cp -f "$src" "$dst" 2>/dev/null
   done
