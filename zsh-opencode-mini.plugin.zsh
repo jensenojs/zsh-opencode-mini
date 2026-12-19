@@ -70,6 +70,17 @@ __zom_cfg_load() {
     for _k in $_empty_keys; do ZOM_CFG[$_k]=""; done
     return 0
   fi
+  # Parsed assignments are cached beside a snapshot of the config text. Hit
+  # path is pure zsh (no Python startup, no forks); edits invalidate by content.
+  local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/zsh-opencode-mini"
+  local cache_file="${cache_dir}/cfg-${ZOM_CONFIG:t}.sh"
+  local snapshot_file="${cache_dir}/cfg-${ZOM_CONFIG:t}.snapshot"
+  if [[ -r "$cache_file" && -r "$snapshot_file" ]] \
+    && [[ "$(<"$ZOM_CONFIG")" == "$(<"$snapshot_file")" ]]; then
+    ZOM_CFG_STATUS=ok
+    source "$cache_file"
+    return 0
+  fi
   local assignments candidate rc=0 found=0
   for candidate in ${=ZOM_PYTHON:-} python3 python3.14 python3.13 python3.12 python3.11; do
     command -v "$candidate" >/dev/null 2>&1 || continue
@@ -197,6 +208,10 @@ PYTOML
     __ZOM_PY=$candidate
     ZOM_CFG_STATUS=ok
     eval "$assignments"
+    if [[ -d "$cache_dir" ]] || mkdir -p "$cache_dir" 2>/dev/null; then
+      print -r -- "$assignments" >| "$cache_file" 2>/dev/null || true
+      print -r -- "$(<"$ZOM_CONFIG")" >| "$snapshot_file" 2>/dev/null || true
+    fi
   else
     print -u2 -- "zsh-opencode-mini: config unparsable, using defaults ($ZOM_CONFIG)"
     ZOM_CFG_STATUS=unparsable
@@ -1318,12 +1333,13 @@ zom-config() {
 # legitimately exceeds it
 if [[ -d "$ZOM_DATA_DIR" ]]; then
   for _ZOM_F in "$ZOM_DATA_DIR"/history-*.jsonl(N); do
-    if (( $(wc -c < "$_ZOM_F" 2>/dev/null || echo 0) > 10485760 )); then
+    zstat -A _ZOM_STAT +size "$_ZOM_F" 2>/dev/null || continue
+    if (( _ZOM_STAT[1] > 10485760 )); then
       print -u2 -- "zsh-opencode-mini: ${_ZOM_F:t} is over 10 MB — likely a runaway producer; inspect and trim it"
       __zom_notice history-oversized "${_ZOM_F:t} is over 10 MB — likely a runaway producer writing shell history; inspect and trim it"
     fi
   done
-  unset _ZOM_F
+  unset _ZOM_F _ZOM_STAT
 fi
 
 # ---- opencode-side parts ----
