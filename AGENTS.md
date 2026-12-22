@@ -45,10 +45,11 @@ companion 插件消费它们（`zom_context`、失败感知、recipe 提示、�
 ## 升级各机
 
 插件与 fork 二进制的升级只有一个入口：在目标机器上跑 `zom-update`
-（`zsh-opencode-mini.plugin.zsh` 里定义）。它依次检查本地无改动、`git fetch`、
-`merge --ff-only`、重新 source 插件，再调 `scripts/install-zom-binary.sh`：后者拿
-`releases/latest/download` 资产的 Last-Modified 对账已装二进制的 mtime，资产更新才
-下载，下载后先运行确认是 zom 构建，没问题才替换。
+（`zsh-opencode-mini.plugin.zsh` 里定义）。它依次检查插件 checkout 无改动、`git fetch`、
+`merge --ff-only`（`devPath` 若指向另一份 git checkout，也快进到同一上游；它可以是
+脏工作树，git 只拒绝会覆盖本地改动的合并）、重新 source 插件，再调
+`scripts/install-zom-binary.sh`：后者拿 `releases/latest/download` 资产的 Last-Modified
+对账已装二进制的 mtime，资产更新才下载，下载后先运行确认是 zom 构建，没问题才替换。
 
 ```zsh
 ssh -o ConnectTimeout=8 <host> 'zsh -ic zom-update'   # fedora / omarchy 同样
@@ -60,7 +61,7 @@ ssh -o ConnectTimeout=8 <host> 'zsh -ic zom-update'   # fedora / omarchy 同样
 - 替换二进制不会打断正在跑的进程，要生效得重启对应的 `opencode-zom serve`，这会结束它
   承载的会话，重启前先问 owner。
 - 只改 `extensions/` 的变更不需要新二进制：各机 `devPath` 直读工作区，`zom-update`
-  拉到最新即可。
+  会把插件 clone 和 `devPath` 工作树都拉到最新，再更新 opencode 侧镜像。
 - 升级后的核对：`ssh <host> '~/.local/bin/opencode-zom --version'`，与 Release 的版本一致。
 
 ## 验证

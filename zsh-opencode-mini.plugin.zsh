@@ -1100,27 +1100,45 @@ zom-update() {
     print -u2 -- "zom-update: $src is not a git checkout"
     return 1
   fi
-  if [[ -n "$(git -C "$src" status --porcelain 2>/dev/null)" ]]; then
-    print -u2 -- "zom-update: $src has local changes — commit or stash them first"
-    return 1
+  local dev_dir="${ZOM_CFG[devPath]:-}"
+  if [[ -n "$dev_dir" ]]; then
+    dev_dir="${dev_dir/#\~/$HOME}"
+    [[ -d "$dev_dir" ]] && dev_dir="${dev_dir:A}" || dev_dir=""
   fi
-  if ! git -C "$src" fetch --quiet origin; then
-    print -u2 -- "zom-update: cannot fetch origin"
-    return 1
-  fi
-  # A diverged checkout is a state to resolve by hand, never to overwrite.
-  # Sheldon and CI checkouts are detached, so there is no @{u}; fast-forward
-  # them to the remote's default branch tip instead.
-  local upstream
-  if ! upstream=$(git -C "$src" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null); then
-    upstream="origin/HEAD"
-    git -C "$src" rev-parse --verify --quiet "$upstream" >/dev/null || upstream="origin/main"
-  fi
-  if ! git -C "$src" merge --ff-only "$upstream" >/dev/null 2>&1; then
-    print -u2 -- "zom-update: $src cannot fast-forward to $upstream — resolve it by hand"
-    return 1
-  fi
+  # --ff-only checks the plugin checkout here: a dirty plugin checkout must stop
+  # before anything changes. The devPath checkout may be a developer's dirty
+  # tree — git itself protects overlapping edits and keeps unrelated ones.
+  local -a repos=("$src")
+  [[ -z "$dev_dir" || "$dev_dir" == "$src" ]] || repos+=("$dev_dir")
+  local repo upstream
+  for repo in "${repos[@]}"; do
+    if [[ "$repo" != "$src" ]] && ! git -C "$repo" rev-parse --git-dir >/dev/null 2>&1; then
+      continue
+    fi
+    if [[ "$repo" == "$src" && -n "$(git -C "$repo" status --porcelain 2>/dev/null)" ]]; then
+      print -u2 -- "zom-update: $repo has local changes — commit or stash them first"
+      return 1
+    fi
+    if ! git -C "$repo" fetch --quiet origin; then
+      print -u2 -- "zom-update: cannot fetch origin for $repo"
+      return 1
+    fi
+    # A diverged checkout is a state to resolve by hand, never to overwrite.
+    # Sheldon and CI checkouts are detached, so there is no @{u}; fast-forward
+    # them to the remote's default branch tip instead.
+    if ! upstream=$(git -C "$repo" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null); then
+      upstream="origin/HEAD"
+      git -C "$repo" rev-parse --verify --quiet "$upstream" >/dev/null || upstream="origin/main"
+    fi
+    if ! git -C "$repo" merge --ff-only "$upstream" >/dev/null 2>&1; then
+      print -u2 -- "zom-update: $repo cannot fast-forward to $upstream — resolve it by hand"
+      return 1
+    fi
+  done
   print -- "zom-update: $(git -C "$src" log --oneline -1)"
+  if (( ${#repos} > 1 )); then
+    print -- "zom-update: devPath $(git -C "${repos[2]}" log --oneline -1)"
+  fi
   source "$src/zsh-opencode-mini.plugin.zsh"
   local installer="$src/scripts/install-zom-binary.sh"
   if [[ -x "$installer" ]]; then

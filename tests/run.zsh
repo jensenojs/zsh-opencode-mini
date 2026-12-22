@@ -1197,8 +1197,17 @@ t_S43_zom_update() {
   git -C "$src" branch -M main
   git -C "$src" push -q -u origin main
 
+  git clone -q "$remote" "$TD/up/dev" 2>/dev/null
+  local dev="$TD/up/dev"
+  write_config <<EOF
+{"companion":{"devPath":"$dev"}}
+EOF
+  print -r -- 'local note' > "$dev/local-note.txt"
+
   git clone -q "$remote" "$other" 2>/dev/null
   print -r -- '# next' >> "$other/zsh-opencode-mini.plugin.zsh"
+  print -r -- '// companion from updated devPath' > "$other/companion.js"
+  git -C "$other" add -A
   git -C "$other" -c user.email=a@b -c user.name=a commit -qam next
   git -C "$other" push -q origin HEAD:main
 
@@ -1207,6 +1216,10 @@ t_S43_zom_update() {
   assert_eq "S43 clean checkout upgrades" "${rc:-0}" "0"
   assert_contains "S43 fast-forwarded to upstream" "$(git -C "$src" log --oneline -1)" "next"
   assert_contains "S43 installer runs after the checkout" "$out" "INSTALLER_RAN"
+  assert_contains "S43 devPath fast-forwarded too" "$(git -C "$dev" log --oneline -1)" "next"
+  assert_eq "S43 devPath keeps unrelated local file" "$(cat "$dev/local-note.txt")" "local note"
+  assert_contains "S43 installer copies updated devPath companion" \
+    "$(cat "$XDG_CONFIG_HOME/opencode/plugins/zom-companion.js")" "updated devPath"
 
   print -r -- '# local' >> "$src/zsh-opencode-mini.plugin.zsh"
   out=$(zsh -f -c "source '$src/zsh-opencode-mini.plugin.zsh'; zom-update" 2>&1) && rc=0 || rc=$?
