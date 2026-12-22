@@ -38,6 +38,15 @@ const activityAt = (session) => {
 const hasNewWork = (messages) =>
   Array.isArray(messages) && messages.some((m) => m?.type === "user" || m?.type === "assistant")
 
+// A deleted session is not a compaction failure: its timer or a sibling's
+// child check may outlive it. Only a missing-session error means "nothing to do".
+const isMissingSession = (error) =>
+  error?._tag === "SessionNotFoundError" ||
+  error?.name === "SessionNotFoundError" ||
+  error?.status === 404 ||
+  error?.statusCode === 404 ||
+  (typeof error?.message === "string" && /session not found/i.test(error.message))
+
 const INSTRUCTION = [
   "This conversation is being compacted for a terminal assistant that keeps one session for months.",
   "Keep only what is still true: standing preferences and constraints, decisions already made,",
@@ -85,6 +94,15 @@ export default {
       while (lastSeen.size > ACTIVITY_CAP) lastSeen.delete(lastSeen.keys().next().value)
     }
 
+    const getSession = async (sid) => {
+      try {
+        return await host.session.get(sid)
+      } catch (e) {
+        if (isMissingSession(e)) return undefined
+        throw e
+      }
+    }
+
     // The newest usage among the sessions that name `sid` as their parent.
     // Sessions are asked for their own record: the alternative, remembering the
     // parent at delta time, would put an async lookup in the hot path and trust
@@ -94,8 +112,12 @@ export default {
       let newest = 0
       for (const [other, ts] of lastSeen) {
         if (other === sid || ts < since) continue
-        const otherSession = await host.session.get(other)
-        if (otherSession?.parentID === sid && ts > newest) newest = ts
+        const otherSession = await getSession(other)
+        if (!otherSession) {
+          lastSeen.delete(other)
+          continue
+        }
+        if (otherSession.parentID === sid && ts > newest) newest = ts
       }
       return newest
     }
@@ -104,6 +126,15 @@ export default {
       clearTimeout(timers.get(sid))
       timers.delete(sid)
     }
+
+    // /new creates a different session; deleting an old one emits this event.
+    // Drop its timer and recency entry instead of discovering the 404 later.
+    ctx.event?.subscribe?.("session.deleted", (event) => {
+      const sid = event?.sessionID ?? event?.info?.sessionID
+      if (!sid) return
+      disarm(sid)
+      lastSeen.delete(sid)
+    })
 
     const arm = (sid, delay) => {
       disarm(sid)
@@ -118,7 +149,7 @@ export default {
       if (firing.has(sid)) return
       firing.add(sid)
       try {
-        const session = await host.session.get(sid)
+        const session = await getSession(sid)
         // A subagent's history is never summoned again; compacting it is waste.
         if (!session || session.parentID) return
         if (session.agent !== host.agent) return
@@ -145,7 +176,11 @@ export default {
         if (!hasNewWork(await host.session.context(sid))) return
         await host.session.compact(sid)
       } catch (e) {
-        host.report?.(`compaction failed for ${sid}: ${e?.message ?? e}`)
+        // A session deleted while its idle timer or compaction was in flight
+        // has nothing left to compact; only real failures are host problems.
+        if (!isMissingSession(e)) {
+          host.report?.(`compaction failed for ${sid}: ${e?.message ?? e}`)
+        }
       } finally {
         firing.delete(sid)
       }
